@@ -4,6 +4,7 @@ import hashlib
 import markdown
 import shutil
 import re
+from datetime import datetime
 from PIL import Image
 import html
 
@@ -272,7 +273,7 @@ a:hover {
 
 </div>
 
-<!-- 下载模态框（仅用于分片大文件及链接下载） -->
+<!-- 下载模态框 -->
 <div id="downloadModal" class="modal">
   <div class="modal-content">
     <h3 id="dlFileName"></h3>
@@ -390,7 +391,7 @@ async function downloadAllParts(parts, useMulti, concurrency, progressCallbacks)
     });
 }
 
-async function mergePartsToBlob(partsInfo, useMulti = true, onProgress, onPartProgress) {
+async function mergePartsToBlob(partsInfo, useMulti, onProgress, onPartProgress, requestedThreads) {
     const totalSize = partsInfo.reduce((s, p) => s + p.size, 0);
     const partTotals = partsInfo.map(p => p.size);
     const partLoaded = new Array(partsInfo.length).fill(0);
@@ -432,11 +433,6 @@ async function mergePartsToBlob(partsInfo, useMulti = true, onProgress, onPartPr
         offset += buf.byteLength;
     }
     return new Blob([merged]);
-}
-
-async function downloadFileAsBlob(url, onProgress) {
-    const buf = await downloadWithProgress(url, onProgress);
-    return new Blob([buf]);
 }
 
 function saveBlob(blob, filename) {
@@ -578,251 +574,372 @@ async function startDownloadFlow(entryEl) {
     modal.style.display = 'block';
 }
 
-// 链接文件下载流程（多线程 URL 分片下载）
-async function startUrlDownloadFlow(name, url, threads) {
+const downloadMiB = 1024 * 1024;
+const stallPromptMs = 8000;
+const stallTimeoutMs = 30000;
+const slowDownloadMs = 10000;
+const slowDownloadSpeed = 128 * 1024;
+
+function defaultDownloadThreads(size, configuredThreads) {
+    if (size <= downloadMiB) return 1;
+    if (size <= 4 * downloadMiB) return 2;
+    if (size <= 16 * downloadMiB) return 4;
+    if (size <= 25 * downloadMiB) return 6;
+    const threads = Number(configuredThreads);
+    return Number.isSafeInteger(threads) && threads > 0 ? threads : 6;
+}
+
+function contentRange(response) {
+    if (response.status !== 206) return null;
+    const match = /^bytes ([0-9]+)-([0-9]+)\/([0-9]+)$/i.exec(response.headers.get('Content-Range') || '');
+    if (!match) return null;
+    const [, start, end, size] = match.map(Number);
+    return Number.isSafeInteger(size) && start <= end && end < size ? { start, end, size } : null;
+}
+
+async function probeDownload(url, knownSize, signal) {
+    const signalController = new AbortController();
+    const timeout = setTimeout(() => signalController.abort(), stallPromptMs);
+    const abort = () => signalController.abort();
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+        const response = await fetch(url, {
+            headers: { Range: 'bytes=0-0' },
+            signal: signalController.signal
+        });
+        const range = contentRange(response);
+        if (range && range.start === 0 && range.end === 0 && !hasContentEncoding(response)) {
+            return { size: range.size, ranged: true, etag: response.headers.get('ETag') };
+        }
+        const size = response.status === 200 ? Number(response.headers.get('Content-Length')) : 0;
+        return { size: size || knownSize, ranged: false };
+    } catch {
+        return { size: knownSize, ranged: false };
+    } finally {
+        clearTimeout(timeout);
+        signalController.abort();
+        signal.removeEventListener('abort', abort);
+    }
+}
+
+function hasContentEncoding(response) {
+    const encoding = response.headers.get('Content-Encoding');
+    return encoding && encoding.toLowerCase() !== 'identity';
+}
+
+class RangeUnavailableError extends Error {}
+
+async function downloadUrlFile(url, metadata, threads, signal, view) {
+    let loaded = 0;
+    let total = metadata.size;
+    let lastLoaded = 0;
+    let lastSample = performance.now();
+    let slowSince = null;
+    let offered = false;
+    let wholeFileActivity = lastSample;
+    let wholeFileController;
+    const transfers = [];
+    let limit = threads;
+    let failure;
+    let notify = () => {};
+    const { ranged, parts } = metadata;
+
+    // Keep received chunks in file order, even if requests finish out of order.
+    function newTransfer(source, start, end) {
+        return { source, start, end, next: start, chunks: [], controller: null, lastActivity: 0 };
+    }
+
+    function updateProgress() {
+        view.progress(loaded, total, transfers);
+    }
+
+    function fetchTransfer(transfer) {
+        const controller = new AbortController();
+        transfer.controller = controller;
+        transfer.lastActivity = performance.now();
+        const { source, next, end } = transfer;
+        const wholePart = parts && next === 0 && end === source.size - 1;
+        void (async () => {
+            try {
+                const response = await fetch(source.url, {
+                    headers: wholePart ? {} : { Range: `bytes=${next}-${end}` },
+                    signal: controller.signal
+                });
+                if (wholePart) {
+                    if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+                } else {
+                    if (response.status === 200 || response.status === 416) throw new RangeUnavailableError();
+                    if (response.status !== 206) throw new Error(`HTTP ${response.status}`);
+                    const range = contentRange(response);
+                    if (!range || range.start !== next || range.end !== end || range.size !== source.size ||
+                        hasContentEncoding(response) || source.etag && response.headers.get('ETag') !== source.etag) {
+                        throw new RangeUnavailableError();
+                    }
+                }
+                const reader = response.body.getReader();
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (controller.signal.aborted) return;
+                    if (done) break;
+                    if (transfer.next + value.length > end + 1) {
+                        if (wholePart) throw new Error('分片大小已变化，请刷新页面后重试。');
+                        throw new RangeUnavailableError();
+                    }
+                    if (!value.length) continue;
+                    transfer.chunks.push(value);
+                    transfer.next += value.length;
+                    transfer.lastActivity = performance.now();
+                    loaded += value.length;
+                    updateProgress();
+                }
+                if (transfer.next !== end + 1) throw new Error('分段下载提前结束，请重试。');
+            } catch (error) {
+                if (!controller.signal.aborted) failure = error;
+                controller.abort();
+            } finally {
+                if (transfer.controller === controller) transfer.controller = null;
+                notify();
+            }
+        })();
+    }
+
+    function fillConnections() {
+        let available = limit - transfers.filter(transfer => transfer.controller).length;
+        for (const transfer of transfers) {
+            if (!available) break;
+            if (!transfer.controller && transfer.next <= transfer.end) {
+                fetchTransfer(transfer);
+                available--;
+            }
+        }
+    }
+
+    function increaseThreads() {
+        const unfinished = transfers.filter(transfer => transfer.next <= transfer.end);
+        if (!unfinished.length) return;
+        const now = performance.now();
+        const restart = unfinished.filter(transfer => transfer.controller &&
+            now - transfer.lastActivity >= stallPromptMs);
+        limit += Math.min(4, limit);
+        for (let i = unfinished.length; i < limit; i++) {
+            const largest = unfinished.reduce((biggest, transfer) =>
+                transfer.end - transfer.next > biggest.end - biggest.next ? transfer : biggest);
+            if (largest.next >= largest.end) break;
+            const midpoint = largest.next + Math.floor((largest.end - largest.next + 1) / 2);
+            const added = newTransfer(largest.source, midpoint, largest.end);
+            largest.end = midpoint - 1;
+            transfers.splice(transfers.indexOf(largest) + 1, 0, added);
+            unfinished.push(added);
+            restart.push(largest);
+        }
+        for (const transfer of restart) {
+            transfer.controller?.abort();
+            transfer.controller = null;
+        }
+        fillConnections();
+        view.threads(Math.min(limit, unfinished.length));
+        updateProgress();
+    }
+
+    const abort = () => {
+        wholeFileController?.abort();
+        transfers.forEach(transfer => transfer.controller?.abort());
+        if (failure || signal.aborted) notify();
+    };
+    signal.throwIfAborted();
+    signal.addEventListener('abort', abort, { once: true });
+    const monitor = setInterval(() => {
+        const now = performance.now();
+        const speed = (loaded - lastLoaded) * 1000 / (now - lastSample);
+        view.speed(speed);
+        slowSince = speed < slowDownloadSpeed ? (slowSince ?? lastSample) : null;
+        lastLoaded = loaded;
+        lastSample = now;
+        const idle = ranged || parts ? transfers.reduce((max, transfer) =>
+            transfer.controller ? Math.max(max, now - transfer.lastActivity) : max, 0) : now - wholeFileActivity;
+        if (idle >= stallTimeoutMs) {
+            failure = new Error('下载连接超时，请重试。');
+            abort();
+            return;
+        }
+        if (!offered && (idle >= stallPromptMs || slowSince !== null && now - slowSince >= slowDownloadMs)) {
+            offered = true;
+            view.slow(ranged ? increaseThreads : null, () => {
+                failure = new Error('请重试下载。');
+                abort();
+            });
+        }
+    }, 1000);
+
+    try {
+        if (ranged || parts) {
+            if (parts) {
+                for (const part of parts) {
+                    if (part.size) transfers.push(newTransfer(part, 0, part.size - 1));
+                }
+            } else {
+                const source = { url, size: total, etag: metadata.etag };
+                const partSize = Math.ceil(total / threads);
+                for (let start = 0; start < total; start += partSize) {
+                    transfers.push(newTransfer(source, start, Math.min(total, start + partSize) - 1));
+                }
+            }
+            view.threads(Math.max(1, Math.min(limit, transfers.length)));
+            updateProgress();
+            await new Promise((resolve, reject) => {
+                notify = () => {
+                    if (failure || signal.aborted) reject(failure || signal.reason);
+                    else if (transfers.every(transfer => !transfer.controller && transfer.next > transfer.end)) resolve();
+                    else fillConnections();
+                };
+                notify();
+            });
+            return new Blob(transfers.flatMap(transfer => transfer.chunks));
+        }
+
+        wholeFileController = new AbortController();
+        const response = await fetch(url, { signal: wholeFileController.signal });
+        if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+        total = Number(response.headers.get('Content-Length')) || 0;
+        wholeFileActivity = performance.now();
+        const chunks = [];
+        const reader = response.body.getReader();
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value.length) continue;
+            chunks.push(value);
+            loaded += value.length;
+            wholeFileActivity = performance.now();
+            updateProgress();
+        }
+        return new Blob(chunks);
+    } catch (error) {
+        throw failure || error;
+    } finally {
+        clearInterval(monitor);
+        signal.removeEventListener('abort', abort);
+        abort();
+        view.clearNotice();
+    }
+}
+
+async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0, parts = null) {
     const modal = document.getElementById('downloadModal');
     const progressArea = document.getElementById('dlProgressArea');
     const startBtn = document.getElementById('dlStartBtn');
     const closeBtn = document.getElementById('dlCloseBtn');
-    const multiThreadCheckbox = document.getElementById('dlMultiThread');
-    const multiThreadLabel = multiThreadCheckbox.parentElement;
     const sizeEl = document.getElementById('dlFileSize');
+    const controller = new AbortController();
+    const { signal } = controller;
 
     document.getElementById('dlFileName').textContent = '📥 下载: ' + name;
-    sizeEl.textContent = '正在获取文件大小...';
-    multiThreadLabel.style.display = 'none';
-    progressArea.innerHTML = '';
-    startBtn.disabled = true;
+    sizeEl.textContent = '正在检测下载连接…';
+    document.getElementById('dlMultiThread').parentElement.style.display = 'none';
+    progressArea.replaceChildren();
     closeBtn.disabled = false;
-
     const newStart = startBtn.cloneNode(true);
-    startBtn.parentNode.replaceChild(newStart, startBtn);
-
+    startBtn.replaceWith(newStart);
+    newStart.disabled = true;
+    closeBtn.onclick = () => {
+        controller.abort();
+        modal.style.display = 'none';
+    };
     modal.style.display = 'block';
 
-    // ---------- 立即获取文件大小 ----------
-    let totalSize = 0;
-    let sizeError = null;
-
-    console.log('[link] 开始获取文件大小:', url);
-
-    try {
-        const headResp = await fetch(url, { method: 'HEAD', mode: 'cors' });
-        console.log('[link] HEAD 状态:', headResp.status);
-        if (headResp.ok) {
-            const cl = headResp.headers.get('Content-Length');
-            console.log('[link] HEAD Content-Length:', cl);
-            if (cl) totalSize = parseInt(cl, 10);
-        }
-    } catch (e) {
-        console.warn('[link] HEAD 请求失败:', e);
-        sizeError = e;
-    }
-
-    if (!totalSize) {
-        try {
-            const rangeResp = await fetch(url, {
-                method: 'GET',
-                headers: { 'Range': 'bytes=0-0' },
-                mode: 'cors'
-            });
-            console.log('[link] Range 状态:', rangeResp.status);
-            const contentRange = rangeResp.headers.get('Content-Range');
-            console.log('[link] Content-Range:', contentRange);
-            if (contentRange) {
-                totalSize = parseInt(contentRange.split('/')[1], 10);
-            } else {
-                const cl = rangeResp.headers.get('Content-Length');
-                if (cl) totalSize = parseInt(cl, 10);
-            }
-        } catch (e) {
-            console.warn('[link] Range 请求失败:', e);
-            if (!sizeError) sizeError = e;
-        }
-    }
-
-    if (totalSize > 0) {
-        sizeEl.textContent = `总大小: ${formatSize(totalSize)} (${threads} 线程)`;
-        newStart.disabled = false;
-    } else {
-        const errMsg = sizeError ? ` (${sizeError.message})` : '';
-        sizeEl.textContent = `⚠️ 无法获取文件大小${errMsg}，将尝试单线程下载`;
-        console.warn('[link] 无法获取大小，将回退单线程');
-        newStart.disabled = false;
-    }
-
-    newStart.addEventListener('click', async () => {
-        newStart.disabled = true;
-        closeBtn.disabled = true;
-        progressArea.innerHTML = '';
-
-        const mainBar = document.createElement('div');
-        mainBar.className = 'progress-bar';
-        mainBar.innerHTML = '<div class="progress-fill" id="mainFill" style="width:0%"></div>';
-        progressArea.appendChild(mainBar);
-        const mainFill = document.getElementById('mainFill');
-        const percentSpan = document.createElement('span');
-        percentSpan.id = 'dlPercent';
-        percentSpan.textContent = '0%';
-        percentSpan.style.marginLeft = '10px';
-        progressArea.appendChild(percentSpan);
-        const speedSpan = document.createElement('span');
-        speedSpan.id = 'dlSpeed';
-        speedSpan.textContent = '0 B/s';
-        speedSpan.style.marginLeft = '10px';
-        progressArea.appendChild(speedSpan);
-
-        let lastTime = Date.now();
-        let lastLoaded = 0;
-        const maxSpeed = 10 * 1024 * 1024;
-
-        try {
-            if (!totalSize) {
-                console.log('[link] 单线程回退下载');
-                const blob = await downloadFileAsBlob(url, (loaded, total) => {
-                    if (total > 0) {
-                        const percent = (loaded / total * 100).toFixed(1);
-                        mainFill.style.width = percent + '%';
-                        percentSpan.textContent = percent + '%';
-                    } else {
-                        percentSpan.textContent = formatSize(loaded);
-                    }
-                    const now = Date.now();
-                    const elapsed = (now - lastTime) / 1000;
-                    if (elapsed > 0.3) {
-                        const speed = (loaded - lastLoaded) / elapsed;
-                        speedSpan.textContent = formatSpeed(speed);
-                        lastTime = now;
-                        lastLoaded = loaded;
-                    }
-                });
-                saveBlob(blob, name);
-                modal.style.display = 'none';
-                return;
-            }
-
-            const partSize = Math.ceil(totalSize / threads);
-            const parts = [];
-            for (let i = 0; i < threads; i++) {
-                const start = i * partSize;
-                const end = Math.min(start + partSize - 1, totalSize - 1);
-                if (start > end) break;
-                parts.push({ start, end });
-            }
-            console.log('[link] 分片:', parts);
-
-            const subContainer = document.createElement('div');
-            parts.forEach((p, i) => {
-                const bar = document.createElement('div');
-                bar.className = 'progress-bar sub-progress';
-                bar.innerHTML = `<div class="progress-fill sub-fill" id="subFill${i}" style="width:0%"></div>`;
-                subContainer.appendChild(bar);
-            });
-            progressArea.appendChild(subContainer);
-            const subBars = parts.map((_, i) => document.getElementById(`subFill${i}`));
-
-            const blob = await downloadUrlInParts(url, parts, totalSize,
-                (loaded, total) => {
-                    const percent = (loaded / total * 100).toFixed(1);
-                    mainFill.style.width = percent + '%';
-                    percentSpan.textContent = percent + '%';
-                    const now = Date.now();
-                    const elapsed = (now - lastTime) / 1000;
-                    if (elapsed > 0.3) {
-                        const speed = (loaded - lastLoaded) / elapsed;
-                        speedSpan.textContent = formatSpeed(speed);
-                        const ratio = Math.min(speed / maxSpeed, 1);
-                        speedSpan.style.color =
-                            `rgb(255,${Math.round(255*(1-ratio))},${Math.round(255*(1-ratio))})`;
-                        speedSpan.style.fontWeight = speed > maxSpeed ? 'bold' : 'normal';
-                        lastTime = now;
-                        lastLoaded = loaded;
-                    }
-                },
-                (i, loaded, total) => {
-                    if (subBars[i]) subBars[i].style.width = (loaded / total * 100) + '%';
-                }
-            );
-            subBars.forEach(b => b.style.width = '100%');
-            saveBlob(blob, name);
-            modal.style.display = 'none';
-        } catch (err) {
-            console.error('[link] 下载失败:', err);
-            showError('下载失败: ' + err.message);
-        } finally {
-            newStart.disabled = false;
-            closeBtn.disabled = false;
-        }
-    });
-
-    closeBtn.onclick = () => modal.style.display = 'none';
-}
-
-// 新增：URL 分片下载核心逻辑
-async function downloadUrlInParts(url, parts, totalSize, onProgress, onPartProgress) {
-    const results = new Array(parts.length);
-    let active = 0;
-    let index = 0;
-    let downloaded = 0;
-    const partLoaded = new Array(parts.length).fill(0);
-    const partTotals = parts.map(p => p.end - p.start + 1);
-
-    const dlPart = async (i) => {
-        const { start, end } = parts[i];
-        const resp = await fetch(url, { headers: { 'Range': `bytes=${start}-${end}` } });
-        if (!resp.ok && resp.status !== 206) throw new Error(`HTTP ${resp.status}`);
-        const reader = resp.body.getReader();
-        const chunks = [];
-        let received = 0;
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            chunks.push(value);
-            received += value.length;
-            const delta = received - partLoaded[i];
-            if (delta > 0) {
-                downloaded += delta;
-                partLoaded[i] = received;
-                if (onProgress) onProgress(downloaded, totalSize);
-            }
-            if (onPartProgress) onPartProgress(i, received, partTotals[i]);
-        }
-        const buf = new Uint8Array(received);
-        let pos = 0;
-        for (const chunk of chunks) {
-            buf.set(chunk, pos);
-            pos += chunk.length;
-        }
-        results[i] = buf.buffer;
-        const remaining = partTotals[i] - partLoaded[i];
-        if (remaining > 0) {
-            downloaded += remaining;
-            partLoaded[i] = partTotals[i];
-            if (onProgress) onProgress(downloaded, totalSize);
-        }
-        if (onPartProgress) onPartProgress(i, partTotals[i], partTotals[i]);
+    let metadata = parts ? {
+        size: knownSize,
+        ranged: true,
+        parts: parts.map(part => ({ url: encodeURIComponent(part.name), size: part.size }))
+    } : await probeDownload(url, knownSize, signal);
+    if (signal.aborted) return;
+    const showThreads = (threads) => {
+        const size = metadata.size ? formatSize(metadata.size) : '大小未知';
+        sizeEl.textContent = `${size} · ${threads} 线程`;
     };
+    const defaultThreads = () => metadata.ranged ?
+        Math.min(metadata.parts?.length ?? Infinity, defaultDownloadThreads(metadata.size, configuredThreads)) : 1;
+    showThreads(defaultThreads());
+    newStart.disabled = false;
 
-    return new Promise((resolve, reject) => {
-        const next = () => {
-            while (active < parts.length && index < parts.length) {
-                const i = index++;
-                active++;
-                dlPart(i).then(() => { active--; next(); }).catch(reject);
-            }
-            if (active === 0 && index === parts.length) {
-                const totalLength = results.reduce((sum, buf) => sum + buf.byteLength, 0);
-                const merged = new Uint8Array(totalLength);
-                let offset = 0;
-                for (const buf of results) {
-                    merged.set(new Uint8Array(buf), offset);
-                    offset += buf.byteLength;
+    newStart.onclick = async () => {
+        newStart.disabled = true;
+        progressArea.innerHTML = `
+            <div class="progress-bar"><div class="progress-fill" style="width:0%"></div></div>
+            <span>0%</span> <span>0 B/s</span>
+            <div></div>
+            <div role="status"></div>`;
+        const [mainBar, percent, speed, subContainer, notice] = progressArea.children;
+        const mainFill = mainBar.firstElementChild;
+        let prompted = false;
+        let retryRequested = false;
+        const view = {
+            threads: showThreads,
+            progress(loaded, total, transfers) {
+                const ratio = total ? Math.min(loaded / total, 1) * 100 : 0;
+                mainFill.style.width = ratio + '%';
+                percent.textContent = total ? ratio.toFixed(1) + '%' : formatSize(loaded);
+                while (subContainer.children.length < transfers.length && transfers.length > 1) {
+                    const bar = document.createElement('div');
+                    bar.className = 'progress-bar sub-progress';
+                    bar.innerHTML = '<div class="progress-fill sub-fill"></div>';
+                    subContainer.appendChild(bar);
                 }
-                resolve(new Blob([merged]));
+                Array.from(subContainer.children).forEach((bar, index) => {
+                    const { start, end, next } = transfers[index];
+                    bar.firstElementChild.style.width = (next - start) / (end - start + 1) * 100 + '%';
+                });
+            },
+            speed: (bytesPerSecond) => { speed.textContent = formatSpeed(bytesPerSecond); },
+            clearNotice: () => notice.replaceChildren(),
+            slow(increase, retry) {
+                if (prompted) return;
+                prompted = true;
+                const message = document.createElement('p');
+                message.textContent = increase ? '下载速度较慢或有分段停滞，是否增加线程继续下载？' :
+                    '下载速度较慢或连接停滞，是否重试？';
+                const accept = document.createElement('button');
+                const keep = document.createElement('button');
+                accept.className = keep.className = 'btn';
+                accept.textContent = increase ? '增加线程' : '重试';
+                keep.textContent = '继续等待';
+                accept.onclick = () => {
+                    view.clearNotice();
+                    if (increase) increase();
+                    else {
+                        retryRequested = true;
+                        retry();
+                    }
+                };
+                keep.onclick = view.clearNotice;
+                notice.replaceChildren(message, accept, keep);
             }
         };
-        next();
-    });
+
+        try {
+            let blob;
+            try {
+                blob = await downloadUrlFile(url, metadata, defaultThreads(), signal, view);
+            } catch (error) {
+                if (!(error instanceof RangeUnavailableError) || signal.aborted) throw error;
+                metadata = { ...metadata, ranged: false };
+                subContainer.replaceChildren();
+                view.progress(0, metadata.size, []);
+                view.speed(0);
+                showThreads(1);
+                blob = await downloadUrlFile(url, metadata, 1, signal, view);
+            }
+            if (!signal.aborted) {
+                saveBlob(blob, name);
+                closeBtn.onclick();
+            }
+        } catch (error) {
+            if (!signal.aborted && !retryRequested) showError('下载失败: ' + error.message);
+        } finally {
+            newStart.disabled = false;
+            if (retryRequested && !signal.aborted) newStart.click();
+        }
+    };
 }
 
 // 图片预览
@@ -914,7 +1031,7 @@ async function previewMedia(entryEl) {
 }
 
 // 文件条目点击入口
-function handleFileClick(entryEl) {
+function handleFileClick(entryEl, fromTarget = false) {
     const type = entryEl.dataset.type;
     const size = parseInt(entryEl.dataset.size);
     const name = entryEl.dataset.name;
@@ -924,7 +1041,7 @@ function handleFileClick(entryEl) {
     if (type === 'link') {
         const redirect = entryEl.dataset.redirect === 'true';
         const threads = parseInt(entryEl.dataset.threads) || 6;
-        if (redirect) {
+        if (redirect && !fromTarget) {
             window.open(url, '_blank');
         } else {
             startUrlDownloadFlow(name, url, threads);
@@ -932,12 +1049,12 @@ function handleFileClick(entryEl) {
         return;
     }
 
-    if (parts && parts.length > 0) {
+    if (fromTarget) {
+        const settings = JSON.parse(localStorage.getItem('siteSettings') || '{}');
+        startUrlDownloadFlow(name, encodeURIComponent(name), settings.downloadThreads, size, parts);
+    } else if (parts && parts.length > 0) {
         startDownloadFlow(entryEl);
-        return;
-    }
-
-    if (type === 'video' || type === 'audio') {
+    } else if (type === 'video' || type === 'audio') {
         previewMedia(entryEl);
     } else if (type === 'image') {
         previewImage(entryEl);
@@ -1044,7 +1161,7 @@ document.addEventListener('DOMContentLoaded', () => {
             previewModal.dispatchEvent(new Event('close'));
         }
         if (event.target == errorModal) errorModal.style.display = 'none';
-        if (event.target == document.getElementById('downloadModal')) document.getElementById('downloadModal').style.display = 'none';
+        if (event.target == document.getElementById('downloadModal')) document.getElementById('dlCloseBtn').click();
     };
 
     const params = new URLSearchParams(window.location.search);
@@ -1052,7 +1169,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (target) {
         const found = [...fileContainer.querySelectorAll('.file-entry')].find(e => e.dataset.name === target);
         if (found) {
-            handleFileClick(found);
+            handleFileClick(found, true);
         } else {
             showError('文件不存在：' + target);
         }
@@ -1210,10 +1327,11 @@ def generate_index_html(root_dir):
         content = ""
 
         # --- 分片文件识别 ---
+        ignored_meta_files = {'index.html', 'info.json', 'info.md', 'update.json', 'updates.json'}
         part_pattern = re.compile(r'^(.+)\.(\d{3,})$')
         potential_parts = {}
         for fn in files:
-            if fn in ['index.html', 'info.json', 'info.md'] or fn.endswith('.link'):
+            if fn in ignored_meta_files or fn.endswith('.link'):
                 continue
             m = part_pattern.match(fn)
             if m:
@@ -1253,14 +1371,14 @@ def generate_index_html(root_dir):
             icon = get_file_icon(base)
             ftype = classify_file(base)
             content += file_entry_template.format(
-                name=base,
+                name=html.escape(base, quote=True),
                 url="",
                 type=ftype,
                 size=total_size,
                 size_text=format_size(total_size),
                 icon=icon,
                 thumb="",
-                parts_attr=f'data-parts=\'{parts_json}\''
+                parts_attr=f'data-parts="{html.escape(parts_json, quote=True)}"'
             )
 
         # 生成 .link 文件条目
@@ -1295,7 +1413,7 @@ def generate_index_html(root_dir):
 
         # 生成普通文件条目
         for file_name in sorted(files):
-            if file_name in ['index.html', 'info.json', 'info.md']:
+            if file_name in ignored_meta_files:
                 continue
             if file_name in all_part_files:
                 continue
@@ -1316,8 +1434,8 @@ def generate_index_html(root_dir):
                     thumb_url = ""
 
             content += file_entry_template.format(
-                name=file_name,
-                url=file_name,
+                name=html.escape(file_name, quote=True),
+                url=html.escape(file_name, quote=True),
                 type=ftype,
                 size=file_size,
                 size_text=format_size(file_size),
@@ -1329,7 +1447,7 @@ def generate_index_html(root_dir):
         # 生成 info.json
         info = {"files": [], "dirs": []}
         for file_name in files:
-            if file_name not in ['index.html', 'info.json', 'info.md']:
+            if file_name not in ignored_meta_files:
                 file_path = os.path.join(root, file_name)
                 with open(file_path, 'rb') as f:
                     sha256_hash = hashlib.sha256(f.read()).hexdigest()
@@ -1370,6 +1488,196 @@ def generate_index_html(root_dir):
 
 
 # =========================
+# 自动生成整合包更新检查接口 (mc/modpacks/<Pack>/update.json)
+# =========================
+
+_MODPACK_VERSION_RE = re.compile(
+    r'[vV]?(\d+(?:[._+\-]\d+)*(?:[._\-]?(?:pre|alpha|beta|rc|snapshot)\d*)?)',
+    re.IGNORECASE,
+)
+_PRERELEASE_RE = re.compile(r'(pre|alpha|beta|rc|snapshot)', re.IGNORECASE)
+
+
+def extract_modpack_version(filename):
+    """从整合包文件名中提取版本号（兼容 1.8.2_0.2.1、1.4.8+0.0.19、1123、1.7.4_0.1.15Pre 等）。"""
+    stem = filename
+    if stem.lower().endswith('.link'):
+        stem = stem[:-5]
+    for ext in ('.mrpack', '.zip'):
+        if stem.lower().endswith(ext):
+            stem = stem[:-len(ext)]
+            break
+    m = _MODPACK_VERSION_RE.search(stem)
+    if not m:
+        return ""
+    return m.group(1).strip('._+-')
+
+
+def version_sort_key(version_str):
+    """生成用于排序的版本键：数字元组 + 正式版优先于预发布版。"""
+    nums = tuple(int(n) for n in re.findall(r'\d+', version_str))
+    is_release = 0 if _PRERELEASE_RE.search(version_str) else 1
+    return (nums, is_release, version_str.lower())
+
+
+def is_semver_like(version_str):
+    """区分多段版本号（如 1.8.2_0.2.1）与纯数字日期号（如 0721 / 1123）。"""
+    return bool(re.search(r'[._+\-]', version_str))
+
+
+def read_first_changelog_line(pack_dir):
+    """若目录内有 changelog.txt 或 info.md，提取简短更新说明作为默认 changelog。"""
+    changelog_txt = os.path.join(pack_dir, 'changelog.txt')
+    if os.path.isfile(changelog_txt):
+        try:
+            with open(changelog_txt, 'r', encoding='utf-8') as f:
+                text = f.read().strip()
+                if text:
+                    return text[:160]
+        except Exception:
+            pass
+    info_md = os.path.join(pack_dir, 'info.md')
+    if os.path.isfile(info_md):
+        try:
+            with open(info_md, 'r', encoding='utf-8') as f:
+                for raw in f:
+                    line = re.sub(r'^[#>*\-\s]+', '', raw).strip()
+                    if line:
+                        return line[:160]
+        except Exception:
+            pass
+    return ""
+
+
+def generate_modpack_updates(output_dir):
+    """扫描 output/mc/modpacks/*，为每个整合包生成 NekoNeko 更新检查器可直接读取的 update.json。"""
+    modpacks_root = os.path.join(output_dir, 'mc', 'modpacks')
+    if not os.path.isdir(modpacks_root):
+        return
+
+    all_packs = {}
+    for pack_name in sorted(os.listdir(modpacks_root)):
+        pack_dir = os.path.join(modpacks_root, pack_name)
+        if not os.path.isdir(pack_dir) or pack_name.startswith('.'):
+            continue
+
+        candidates = []
+        for fn in sorted(os.listdir(pack_dir)):
+            if fn.startswith('.'):
+                continue
+            fpath = os.path.join(pack_dir, fn)
+            if not os.path.isfile(fpath):
+                continue
+
+            lower = fn.lower()
+            entry_type = None
+            display_name = fn
+            direct_url = fn
+
+            if lower.endswith('.mrpack.link') or lower.endswith('.zip.link'):
+                link_data = parse_link_file(fpath)
+                link_url = link_data.get('url', '').strip()
+                if not link_url:
+                    continue
+                entry_type = 'link'
+                display_name = fn[:-5]
+                direct_url = link_url
+            elif lower.endswith('.mrpack'):
+                entry_type = 'file'
+                display_name = fn
+                direct_url = './' + fn
+            elif lower.endswith('.zip'):
+                entry_type = 'zip'
+                display_name = fn
+                direct_url = './' + fn
+            else:
+                continue
+
+            ver = extract_modpack_version(display_name)
+            if not ver:
+                continue
+            mtime = os.path.getmtime(fpath)
+            candidates.append({
+                'version': ver,
+                'file': display_name,
+                'url': direct_url,
+                'type': entry_type,
+                'mtime': mtime,
+                'semver_like': is_semver_like(ver),
+            })
+
+        # 若同时存在 .mrpack(.link) 与普通 .zip，优先只把 .mrpack 作为版本列表
+        mrpack_candidates = [c for c in candidates if c['file'].lower().endswith('.mrpack')]
+        if mrpack_candidates:
+            candidates = mrpack_candidates
+
+        if not candidates:
+            continue
+
+        # 若目录混用了早期日期号（如 0721）和后续多段版本号（如 1.9.6_0.2.4），
+        # 以最新修改文件所属的版本风格为主进行排序，避免 721 > 1 的误判。
+        styles = {c['semver_like'] for c in candidates}
+        if len(styles) > 1:
+            newest_style = max(candidates, key=lambda c: c['mtime'])['semver_like']
+            candidates.sort(
+                key=lambda c: (c['semver_like'] == newest_style, version_sort_key(c['version']), c['mtime']),
+                reverse=True,
+            )
+        else:
+            candidates.sort(
+                key=lambda c: (version_sort_key(c['version']), c['mtime']),
+                reverse=True,
+            )
+
+        latest = candidates[0]
+        update_data = {
+            'pack': pack_name,
+            'version': latest['version'],
+            'file': latest['file'],
+            'downloadUrl': './index.html',
+            'directUrl': latest['url'],
+            'changelog': read_first_changelog_line(pack_dir),
+            'updatedAt': datetime.fromtimestamp(latest['mtime']).isoformat(timespec='seconds'),
+            'versions': [
+                {
+                    'version': c['version'],
+                    'file': c['file'],
+                    'url': c['url'],
+                    'type': c['type'],
+                }
+                for c in candidates
+            ],
+        }
+
+        # 支持作者在源目录放置手写 update.json 覆盖任意字段（如自定义 changelog / downloadUrl / version）
+        update_path = os.path.join(pack_dir, 'update.json')
+        if os.path.isfile(update_path):
+            try:
+                with open(update_path, 'r', encoding='utf-8') as f:
+                    manual = json.load(f)
+                if isinstance(manual, dict):
+                    update_data.update(manual)
+            except Exception as e:
+                print(f"⚠️ 合并手动 update.json 失败 ({update_path}): {e}")
+
+        with open(update_path, 'w', encoding='utf-8') as f:
+            json.dump(update_data, f, ensure_ascii=False, indent=2)
+
+        all_packs[pack_name] = {
+            'version': update_data['version'],
+            'file': update_data['file'],
+            'updateUrl': f'./{pack_name}/update.json',
+            'downloadUrl': f'./{pack_name}/index.html',
+            'updatedAt': update_data['updatedAt'],
+        }
+
+    summary_path = os.path.join(modpacks_root, 'updates.json')
+    with open(summary_path, 'w', encoding='utf-8') as f:
+        json.dump({'packs': all_packs}, f, ensure_ascii=False, indent=2)
+    print(f"📦 已生成 {len(all_packs)} 个整合包的 update.json 与汇总 updates.json")
+
+
+# =========================
 # 主程序
 # =========================
 
@@ -1383,6 +1691,8 @@ if __name__ == "__main__":
     os.makedirs(output_dir, exist_ok=True)
 
     copy_files(source_dir, output_dir)
+
+    generate_modpack_updates(output_dir)
 
     generate_index_html(output_dir)
 
