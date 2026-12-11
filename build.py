@@ -216,6 +216,31 @@ a:hover {
     background: #64B5F6;
 }
 
+.download-segments {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
+    gap: 4px 8px;
+    margin-top: 8px;
+}
+
+.download-game {
+    margin-top: 16px;
+}
+
+.download-game summary {
+    cursor: pointer;
+}
+
+.download-game canvas {
+    display: block;
+    width: 100%;
+    max-width: 480px;
+    margin: 8px 0;
+    border: 1px solid #dcd4ef;
+    border-radius: 8px;
+    cursor: pointer;
+}
+
 /* 文本预览 */
 .text-preview {
     white-space: pre-wrap;
@@ -283,6 +308,13 @@ a:hover {
     <div id="dlProgressArea" class="progress-container"></div>
     <button id="dlStartBtn" class="btn">开始下载</button>
     <button id="dlCloseBtn" class="btn btn-close">关闭</button>
+    <details id="dlGame" class="download-game">
+      <summary>小游戏 · 猫猫跳跳</summary>
+      <canvas id="dlGameCanvas" width="480" height="144" tabindex="0" aria-label="猫猫跳跳：点击画面或按空格跳过水坑">猫猫跳跳需要支持 Canvas 的浏览器。</canvas>
+      <button id="dlGameJump" type="button" class="btn">开始游戏</button>
+      <span id="dlGameScore">得分：0</span>
+      <p id="dlGameStatus" role="status">点画面或按空格跳过水坑。</p>
+    </details>
   </div>
 </div>
 
@@ -470,6 +502,139 @@ function showError(msg) {
     errorModal.style.display = 'block';
 }
 
+const downloadGamePanel = document.getElementById('dlGame');
+const resetDownloadGame = initDownloadGame();
+
+function hideDownloadModal(modal) {
+    resetDownloadGame();
+    downloadGamePanel.open = false;
+    modal.style.display = 'none';
+}
+
+function initDownloadGame() {
+    const canvas = document.getElementById('dlGameCanvas');
+    const ctx = canvas.getContext('2d');
+    const button = document.getElementById('dlGameJump');
+    const status = document.getElementById('dlGameStatus');
+    const scoreText = document.getElementById('dlGameScore');
+    if (!ctx) {
+        button.disabled = true;
+        status.textContent = '当前浏览器无法运行小游戏。';
+        return () => {};
+    }
+
+    const ground = 112;
+    const catX = 64;
+    const puddleWidth = 32;
+    let frame = 0;
+    let previousTime;
+    let running = false;
+    let height = 0;
+    let velocity = 0;
+    let puddleX = canvas.width - 36;
+    let passed = false;
+    let score = 0;
+
+    function draw() {
+        ctx.fillStyle = '#f5efff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#e5daf7';
+        ctx.fillRect(0, ground, canvas.width, canvas.height - ground);
+        ctx.fillStyle = '#9b83c9';
+        ctx.fillRect(0, ground, canvas.width, 2);
+        ctx.fillStyle = '#4886cb';
+        ctx.beginPath();
+        ctx.ellipse(puddleX + puddleWidth / 2, ground + 1, puddleWidth / 2, 5, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        const catY = ground - height;
+        ctx.strokeStyle = '#663b95';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(catX + 2, catY - 8);
+        ctx.quadraticCurveTo(catX - 9, catY - 7, catX - 9, catY - 16);
+        ctx.stroke();
+        ctx.fillStyle = '#663b95';
+        ctx.fillRect(catX, catY - 19, 25, 19);
+        ctx.beginPath();
+        ctx.moveTo(catX + 1, catY - 17);
+        ctx.lineTo(catX + 3, catY - 29);
+        ctx.lineTo(catX + 10, catY - 19);
+        ctx.lineTo(catX + 17, catY - 19);
+        ctx.lineTo(catX + 23, catY - 29);
+        ctx.lineTo(catX + 25, catY - 17);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(catX + 10, catY - 13, 3, 3);
+        ctx.fillRect(catX + 19, catY - 13, 3, 3);
+    }
+
+    function stop() {
+        running = false;
+        cancelAnimationFrame(frame);
+        previousTime = undefined;
+    }
+
+    function reset() {
+        stop();
+        height = velocity = score = 0;
+        puddleX = canvas.width - 36;
+        passed = false;
+        button.textContent = '开始游戏';
+        scoreText.textContent = '得分：0';
+        status.textContent = '点画面或按空格跳过水坑。';
+        draw();
+    }
+
+    function tick(now) {
+        const dt = previousTime === undefined ? 0 : Math.min((now - previousTime) / 1000, 0.033);
+        previousTime = now;
+        height = Math.max(0, height + velocity * dt);
+        velocity = height > 0 ? velocity - 1200 * dt : 0;
+        puddleX -= Math.min(310, 165 + score * 9) * dt;
+
+        if (puddleX + puddleWidth > catX + 4 && puddleX < catX + 21 && height < 12) {
+            stop();
+            button.textContent = '再玩一次';
+            status.textContent = '踩到水坑啦！';
+        } else if (!passed && puddleX + puddleWidth <= catX + 4) {
+            passed = true;
+            scoreText.textContent = '得分：' + ++score;
+        }
+        if (puddleX + puddleWidth < 0) {
+            puddleX = canvas.width + Math.random() * 100;
+            passed = false;
+        }
+        draw();
+        if (running) frame = requestAnimationFrame(tick);
+    }
+
+    function jump() {
+        if (!running) {
+            reset();
+            running = true;
+            button.textContent = '跳跃';
+            status.textContent = '';
+            frame = requestAnimationFrame(tick);
+            return;
+        }
+        if (height === 0) velocity = 330;
+    }
+
+    button.addEventListener('click', jump);
+    canvas.addEventListener('click', jump);
+    downloadGamePanel.addEventListener('keydown', event => {
+        if (event.key !== 'ArrowUp' && !(event.target === canvas && event.key === ' ')) return;
+        event.preventDefault();
+        if (!event.repeat) jump();
+    });
+    downloadGamePanel.addEventListener('toggle', () => {
+        if (!downloadGamePanel.open) reset();
+    });
+    reset();
+    return reset;
+}
+
 // 下载窗格（仅用于分片文件）
 async function startDownloadFlow(entryEl) {
     const name = entryEl.dataset.name;
@@ -519,6 +684,7 @@ async function startDownloadFlow(entryEl) {
         let subBars = [];
         if (useMulti) {
             const subContainer = document.createElement('div');
+            subContainer.className = 'download-segments';
             parts.forEach((p, i) => {
                 const bar = document.createElement('div');
                 bar.className = 'progress-bar sub-progress';
@@ -531,11 +697,22 @@ async function startDownloadFlow(entryEl) {
 
         let lastTime = Date.now();
         let lastLoaded = 0;
+        let downloaded = 0;
+        let sampledBytes = 0;
+        let sampledAt = performance.now();
+        const updateSlowHint = addSlowDownloadHint(progressArea);
+        const slowMonitor = setInterval(() => {
+            const now = performance.now();
+            updateSlowHint((downloaded - sampledBytes) * 1000 / (now - sampledAt), now);
+            sampledBytes = downloaded;
+            sampledAt = now;
+        }, 1000);
         const maxSpeed = 10 * 1024 * 1024;
 
         try {
             const blob = await mergePartsToBlob(parts, useMulti,
                 (loaded, total) => {
+                    downloaded = loaded;
                     const percent = (loaded / total * 100).toFixed(1);
                     mainFill.style.width = percent + '%';
                     percentSpan.textContent = percent + '%';
@@ -563,16 +740,17 @@ async function startDownloadFlow(entryEl) {
             );
             if (useMulti) subBars.forEach(b => b.style.width = '100%');
             saveBlob(blob, name);
-            modal.style.display = 'none';
+            hideDownloadModal(modal);
         } catch (err) {
             showError('下载失败: ' + err.message);
         } finally {
+            clearInterval(slowMonitor);
             newStart.disabled = false;
             closeBtn.disabled = false;
         }
     });
 
-    closeBtn.onclick = () => modal.style.display = 'none';
+    closeBtn.onclick = () => hideDownloadModal(modal);
     modal.style.display = 'block';
 }
 
@@ -584,6 +762,20 @@ const slowDownloadSpeed = 128 * 1024;
 const maxDownloadThreads = 24;
 const maxSegmentRetries = 4;
 const progressIntervalMs = 100;
+const refreshHintAfterMs = 45000;
+
+function addSlowDownloadHint(container) {
+    const hint = document.createElement('p');
+    hint.hidden = true;
+    hint.setAttribute('role', 'status');
+    hint.textContent = '如果感觉太慢的话呢，等几分钟后刷新一下可能会快一点哦。刷新页面会重新开始当前下载。';
+    container.appendChild(hint);
+    let slowSince = null;
+    return (speed, now) => {
+        slowSince = speed < slowDownloadSpeed ? (slowSince ?? now) : null;
+        hint.hidden = slowSince === null || now - slowSince < refreshHintAfterMs;
+    };
+}
 
 function defaultDownloadThreads(size, configuredThreads) {
     if (size <= downloadMiB) return 1;
@@ -768,6 +960,7 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
         const speed = Math.max(0, loaded - lastLoaded) * 1000 / (now - lastSample);
         averageSpeed = averageSpeed * 0.6 + speed * 0.4;
         view.speed(averageSpeed);
+        view.refreshHint(averageSpeed, now);
         slowSince = averageSpeed < slowDownloadSpeed ? (slowSince ?? lastSample) : null;
         lastLoaded = loaded;
         lastSample = now;
@@ -874,7 +1067,7 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
     newStart.disabled = true;
     closeBtn.onclick = () => {
         controller.abort();
-        modal.style.display = 'none';
+        hideDownloadModal(modal);
     };
     modal.style.display = 'block';
 
@@ -899,7 +1092,7 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
         progressArea.innerHTML = `
             <div class="progress-bar"><div class="progress-fill" style="width:0%"></div></div>
             <span>0%</span> <span>0 B/s</span>
-            <div></div>
+            <div class="download-segments"></div>
             <div role="status"></div>
             <div role="status"></div>`;
         const [mainBar, percent, speed, subContainer, retryStatus, notice] = progressArea.children;
@@ -908,12 +1101,12 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
         let retryRequested = false;
         const view = {
             threads: showThreads,
+            refreshHint: addSlowDownloadHint(progressArea),
             progress(loaded, total, transfers) {
                 const ratio = total ? Math.min(loaded / total, 1) * 100 : 0;
                 mainFill.style.width = ratio + '%';
                 percent.textContent = total ? ratio.toFixed(1) + '%' : formatSize(loaded);
-                const showSegments = transfers.length > 1 && transfers.length <= 12;
-                while (showSegments && subContainer.children.length < transfers.length) {
+                while (transfers.length > 1 && subContainer.children.length < transfers.length) {
                     const bar = document.createElement('div');
                     bar.className = 'progress-bar sub-progress';
                     bar.innerHTML = '<div class="progress-fill sub-fill"></div>';
@@ -921,7 +1114,8 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
                 }
                 Array.from(subContainer.children).forEach((bar, index) => {
                     const { start, end, next } = transfers[index];
-                    bar.firstElementChild.style.width = (next - start) / (end - start + 1) * 100 + '%';
+                    const width = (next - start) / (end - start + 1) * 100 + '%';
+                    if (bar.firstElementChild.style.width !== width) bar.firstElementChild.style.width = width;
                 });
             },
             speed: (bytesPerSecond) => { speed.textContent = formatSpeed(bytesPerSecond); },
