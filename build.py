@@ -7,6 +7,7 @@ import re
 from datetime import datetime
 from PIL import Image
 import html
+from urllib.parse import quote
 
 # =========================
 # HTML 模板
@@ -1630,11 +1631,12 @@ def generate_modpack_updates(output_dir):
             )
 
         latest = candidates[0]
+        latest_target_query = f'?target={quote(latest["file"], safe="")}'
         update_data = {
             'pack': pack_name,
             'version': latest['version'],
             'file': latest['file'],
-            'downloadUrl': './index.html',
+            'downloadUrl': f'./index.html{latest_target_query}',
             'directUrl': latest['url'],
             'changelog': read_first_changelog_line(pack_dir),
             'updatedAt': datetime.fromtimestamp(latest['mtime']).isoformat(timespec='seconds'),
@@ -1642,6 +1644,7 @@ def generate_modpack_updates(output_dir):
                 {
                     'version': c['version'],
                     'file': c['file'],
+                    'downloadUrl': f'./index.html?target={quote(c["file"], safe="")}',
                     'url': c['url'],
                     'type': c['type'],
                 }
@@ -1656,18 +1659,26 @@ def generate_modpack_updates(output_dir):
                 with open(update_path, 'r', encoding='utf-8') as f:
                     manual = json.load(f)
                 if isinstance(manual, dict):
+                    has_manual_download_url = 'downloadUrl' in manual
                     update_data.update(manual)
+                    if not has_manual_download_url and update_data.get('file'):
+                        update_data['downloadUrl'] = f'./index.html?target={quote(update_data["file"], safe="")}'
             except Exception as e:
                 print(f"⚠️ 合并手动 update.json 失败 ({update_path}): {e}")
 
         with open(update_path, 'w', encoding='utf-8') as f:
             json.dump(update_data, f, ensure_ascii=False, indent=2)
 
+        summary_download_url = (
+            f'./{pack_name}/index.html?target={quote(update_data["file"], safe="")}'
+            if update_data.get('file')
+            else f'./{pack_name}/index.html'
+        )
         all_packs[pack_name] = {
             'version': update_data['version'],
             'file': update_data['file'],
             'updateUrl': f'./{pack_name}/update.json',
-            'downloadUrl': f'./{pack_name}/index.html',
+            'downloadUrl': summary_download_url,
             'updatedAt': update_data['updatedAt'],
         }
 
