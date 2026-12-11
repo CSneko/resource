@@ -488,6 +488,7 @@ async function startDownloadFlow(entryEl) {
     progressArea.innerHTML = '';
     startBtn.disabled = false;
     closeBtn.disabled = false;
+    closeBtn.textContent = '关闭';
 
     const newStart = startBtn.cloneNode(true);
     startBtn.parentNode.replaceChild(newStart, startBtn);
@@ -580,6 +581,9 @@ const stallPromptMs = 8000;
 const stallTimeoutMs = 30000;
 const slowDownloadMs = 10000;
 const slowDownloadSpeed = 128 * 1024;
+const maxDownloadThreads = 24;
+const maxSegmentRetries = 4;
+const progressIntervalMs = 100;
 
 function defaultDownloadThreads(size, configuredThreads) {
     if (size <= downloadMiB) return 1;
@@ -587,7 +591,7 @@ function defaultDownloadThreads(size, configuredThreads) {
     if (size <= 16 * downloadMiB) return 4;
     if (size <= 25 * downloadMiB) return 6;
     const threads = Number(configuredThreads);
-    return Number.isSafeInteger(threads) && threads > 0 ? threads : 6;
+    return Number.isSafeInteger(threads) && threads > 0 ? Math.min(threads, maxDownloadThreads) : 6;
 }
 
 function contentRange(response) {
@@ -629,12 +633,20 @@ function hasContentEncoding(response) {
 }
 
 class RangeUnavailableError extends Error {}
+class DownloadHttpError extends Error {
+    constructor(status) {
+        super(`HTTP ${status}`);
+        this.status = status;
+    }
+}
 
 async function downloadUrlFile(url, metadata, threads, signal, view) {
     let loaded = 0;
     let total = metadata.size;
     let lastLoaded = 0;
     let lastSample = performance.now();
+    let lastProgress = -Infinity;
+    let averageSpeed = 0;
     let slowSince = null;
     let offered = false;
     let wholeFileActivity = lastSample;
@@ -647,10 +659,16 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
 
     // Keep received chunks in file order, even if requests finish out of order.
     function newTransfer(source, start, end) {
-        return { source, start, end, next: start, chunks: [], controller: null, lastActivity: 0 };
+        return {
+            source, start, end, next: start, chunks: [], controller: null,
+            lastActivity: 0, retryAt: 0, retries: 0, timedOut: false
+        };
     }
 
-    function updateProgress() {
+    function updateProgress(force = false) {
+        const now = performance.now();
+        if (!force && now - lastProgress < progressIntervalMs) return;
+        lastProgress = now;
         view.progress(loaded, total, transfers);
     }
 
@@ -658,6 +676,7 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
         const controller = new AbortController();
         transfer.controller = controller;
         transfer.lastActivity = performance.now();
+        transfer.timedOut = false;
         const { source, next, end } = transfer;
         const wholePart = parts && next === 0 && end === source.size - 1;
         void (async () => {
@@ -666,11 +685,16 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
                     headers: wholePart ? {} : { Range: `bytes=${next}-${end}` },
                     signal: controller.signal
                 });
-                if (wholePart) {
-                    if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+                if (parts && response.status === 200) {
+                    // Some hosts can serve a whole split file but cannot resume it with Range.
+                    loaded -= transfer.next - transfer.start;
+                    transfer.chunks.length = 0;
+                    transfer.next = transfer.start;
+                    source.etag = response.headers.get('ETag');
                 } else {
+                    if (wholePart) throw new DownloadHttpError(response.status);
                     if (response.status === 200 || response.status === 416) throw new RangeUnavailableError();
-                    if (response.status !== 206) throw new Error(`HTTP ${response.status}`);
+                    if (response.status !== 206) throw new DownloadHttpError(response.status);
                     const range = contentRange(response);
                     if (!range || range.start !== next || range.end !== end || range.size !== source.size ||
                         hasContentEncoding(response) || source.etag && response.headers.get('ETag') !== source.etag) {
@@ -680,10 +704,10 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
                 const reader = response.body.getReader();
                 while (true) {
                     const { done, value } = await reader.read();
-                    if (controller.signal.aborted) return;
+                    controller.signal.throwIfAborted();
                     if (done) break;
                     if (transfer.next + value.length > end + 1) {
-                        if (wholePart) throw new Error('分片大小已变化，请刷新页面后重试。');
+                        if (parts) throw new RangeUnavailableError('分片大小已变化，请刷新页面后重试。');
                         throw new RangeUnavailableError();
                     }
                     if (!value.length) continue;
@@ -693,9 +717,18 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
                     loaded += value.length;
                     updateProgress();
                 }
-                if (transfer.next !== end + 1) throw new Error('分段下载提前结束，请重试。');
+                if (transfer.next !== end + 1) throw new Error('分段下载提前结束。');
             } catch (error) {
-                if (!controller.signal.aborted) failure = error;
+                if (!failure && !signal.aborted && (!controller.signal.aborted || transfer.timedOut)) {
+                    const transient = !(error instanceof RangeUnavailableError) &&
+                        (!(error instanceof DownloadHttpError) || [408, 425, 429].includes(error.status) || error.status >= 500);
+                    if (transient && transfer.retries < maxSegmentRetries) {
+                        transfer.retryAt = performance.now() + 500 * 2 ** transfer.retries + Math.random() * 250;
+                        transfer.retries++;
+                    } else {
+                        failure = transfer.timedOut ? new Error('分段连接多次超时，请稍后重试。') : error;
+                    }
+                }
                 controller.abort();
             } finally {
                 if (transfer.controller === controller) transfer.controller = null;
@@ -706,9 +739,10 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
 
     function fillConnections() {
         let available = limit - transfers.filter(transfer => transfer.controller).length;
+        const now = performance.now();
         for (const transfer of transfers) {
-            if (!available) break;
-            if (!transfer.controller && transfer.next <= transfer.end) {
+            if (available <= 0) break;
+            if (!transfer.controller && transfer.next <= transfer.end && transfer.retryAt <= now) {
                 fetchTransfer(transfer);
                 available--;
             }
@@ -717,29 +751,9 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
 
     function increaseThreads() {
         const unfinished = transfers.filter(transfer => transfer.next <= transfer.end);
-        if (!unfinished.length) return;
-        const now = performance.now();
-        const restart = unfinished.filter(transfer => transfer.controller &&
-            now - transfer.lastActivity >= stallPromptMs);
-        limit += Math.min(4, limit);
-        for (let i = unfinished.length; i < limit; i++) {
-            const largest = unfinished.reduce((biggest, transfer) =>
-                transfer.end - transfer.next > biggest.end - biggest.next ? transfer : biggest);
-            if (largest.next >= largest.end) break;
-            const midpoint = largest.next + Math.floor((largest.end - largest.next + 1) / 2);
-            const added = newTransfer(largest.source, midpoint, largest.end);
-            largest.end = midpoint - 1;
-            transfers.splice(transfers.indexOf(largest) + 1, 0, added);
-            unfinished.push(added);
-            restart.push(largest);
-        }
-        for (const transfer of restart) {
-            transfer.controller?.abort();
-            transfer.controller = null;
-        }
+        limit = Math.min(limit + 4, maxDownloadThreads, unfinished.length);
         fillConnections();
-        view.threads(Math.min(limit, unfinished.length));
-        updateProgress();
+        view.threads(limit);
     }
 
     const abort = () => {
@@ -751,21 +765,33 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
     signal.addEventListener('abort', abort, { once: true });
     const monitor = setInterval(() => {
         const now = performance.now();
-        const speed = (loaded - lastLoaded) * 1000 / (now - lastSample);
-        view.speed(speed);
-        slowSince = speed < slowDownloadSpeed ? (slowSince ?? lastSample) : null;
+        const speed = Math.max(0, loaded - lastLoaded) * 1000 / (now - lastSample);
+        averageSpeed = averageSpeed * 0.6 + speed * 0.4;
+        view.speed(averageSpeed);
+        slowSince = averageSpeed < slowDownloadSpeed ? (slowSince ?? lastSample) : null;
         lastLoaded = loaded;
         lastSample = now;
-        const idle = ranged || parts ? transfers.reduce((max, transfer) =>
-            transfer.controller ? Math.max(max, now - transfer.lastActivity) : max, 0) : now - wholeFileActivity;
-        if (idle >= stallTimeoutMs) {
+        if (ranged || parts) {
+            for (const transfer of transfers) {
+                if (transfer.controller && !transfer.timedOut && now - transfer.lastActivity >= stallTimeoutMs) {
+                    transfer.timedOut = true;
+                    transfer.controller.abort();
+                }
+            }
+            view.retries(transfers.filter(transfer => transfer.retries > 0 && transfer.next <= transfer.end).length);
+            updateProgress(true);
+            notify();
+        } else if (now - wholeFileActivity >= stallTimeoutMs) {
             failure = new Error('下载连接超时，请重试。');
             abort();
             return;
         }
-        if (!offered && (idle >= stallPromptMs || slowSince !== null && now - slowSince >= slowDownloadMs)) {
+        const canIncrease = limit < maxDownloadThreads &&
+            transfers.filter(transfer => transfer.next <= transfer.end).length > limit;
+        const slowConnection = slowSince !== null && now - slowSince >= slowDownloadMs;
+        if (!offered && slowConnection && (canIncrease || !ranged && !parts)) {
             offered = true;
-            view.slow(ranged ? increaseThreads : null, () => {
+            view.slow(canIncrease ? increaseThreads : null, () => {
                 failure = new Error('请重试下载。');
                 abort();
             });
@@ -780,13 +806,13 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
                 }
             } else {
                 const source = { url, size: total, etag: metadata.etag };
-                const partSize = Math.ceil(total / threads);
+                const partSize = Math.max(downloadMiB, Math.ceil(total / (threads * 3)));
                 for (let start = 0; start < total; start += partSize) {
                     transfers.push(newTransfer(source, start, Math.min(total, start + partSize) - 1));
                 }
             }
             view.threads(Math.max(1, Math.min(limit, transfers.length)));
-            updateProgress();
+            updateProgress(true);
             await new Promise((resolve, reject) => {
                 notify = () => {
                     if (failure || signal.aborted) reject(failure || signal.reason);
@@ -795,13 +821,14 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
                 };
                 notify();
             });
+            updateProgress(true);
             return new Blob(transfers.flatMap(transfer => transfer.chunks));
         }
 
         wholeFileController = new AbortController();
         const response = await fetch(url, { signal: wholeFileController.signal });
         if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
-        total = Number(response.headers.get('Content-Length')) || 0;
+        total = Number(response.headers.get('Content-Length')) || metadata.size || 0;
         wholeFileActivity = performance.now();
         const chunks = [];
         const reader = response.body.getReader();
@@ -814,6 +841,7 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
             wholeFileActivity = performance.now();
             updateProgress();
         }
+        updateProgress(true);
         return new Blob(chunks);
     } catch (error) {
         throw failure || error;
@@ -821,6 +849,7 @@ async function downloadUrlFile(url, metadata, threads, signal, view) {
         clearInterval(monitor);
         signal.removeEventListener('abort', abort);
         abort();
+        view.retries(0);
         view.clearNotice();
     }
 }
@@ -839,6 +868,7 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
     document.getElementById('dlMultiThread').parentElement.style.display = 'none';
     progressArea.replaceChildren();
     closeBtn.disabled = false;
+    closeBtn.textContent = '关闭';
     const newStart = startBtn.cloneNode(true);
     startBtn.replaceWith(newStart);
     newStart.disabled = true;
@@ -865,12 +895,14 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
 
     newStart.onclick = async () => {
         newStart.disabled = true;
+        closeBtn.textContent = '取消下载';
         progressArea.innerHTML = `
             <div class="progress-bar"><div class="progress-fill" style="width:0%"></div></div>
             <span>0%</span> <span>0 B/s</span>
             <div></div>
+            <div role="status"></div>
             <div role="status"></div>`;
-        const [mainBar, percent, speed, subContainer, notice] = progressArea.children;
+        const [mainBar, percent, speed, subContainer, retryStatus, notice] = progressArea.children;
         const mainFill = mainBar.firstElementChild;
         let prompted = false;
         let retryRequested = false;
@@ -880,7 +912,8 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
                 const ratio = total ? Math.min(loaded / total, 1) * 100 : 0;
                 mainFill.style.width = ratio + '%';
                 percent.textContent = total ? ratio.toFixed(1) + '%' : formatSize(loaded);
-                while (subContainer.children.length < transfers.length && transfers.length > 1) {
+                const showSegments = transfers.length > 1 && transfers.length <= 12;
+                while (showSegments && subContainer.children.length < transfers.length) {
                     const bar = document.createElement('div');
                     bar.className = 'progress-bar sub-progress';
                     bar.innerHTML = '<div class="progress-fill sub-fill"></div>';
@@ -892,6 +925,10 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
                 });
             },
             speed: (bytesPerSecond) => { speed.textContent = formatSpeed(bytesPerSecond); },
+            retries(count) {
+                const message = count ? `正在续传或重试 ${count} 个分段…` : '';
+                if (retryStatus.textContent !== message) retryStatus.textContent = message;
+            },
             clearNotice: () => notice.replaceChildren(),
             slow(increase, retry) {
                 if (prompted) return;
@@ -922,7 +959,7 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
             try {
                 blob = await downloadUrlFile(url, metadata, defaultThreads(), signal, view);
             } catch (error) {
-                if (!(error instanceof RangeUnavailableError) || signal.aborted) throw error;
+                if (!(error instanceof RangeUnavailableError) || signal.aborted || metadata.parts) throw error;
                 metadata = { ...metadata, ranged: false };
                 subContainer.replaceChildren();
                 view.progress(0, metadata.size, []);
@@ -938,6 +975,7 @@ async function startUrlDownloadFlow(name, url, configuredThreads, knownSize = 0,
             if (!signal.aborted && !retryRequested) showError('下载失败: ' + error.message);
         } finally {
             newStart.disabled = false;
+            closeBtn.textContent = '关闭';
             if (retryRequested && !signal.aborted) newStart.click();
         }
     };
@@ -1162,7 +1200,6 @@ document.addEventListener('DOMContentLoaded', () => {
             previewModal.dispatchEvent(new Event('close'));
         }
         if (event.target == errorModal) errorModal.style.display = 'none';
-        if (event.target == document.getElementById('downloadModal')) document.getElementById('dlCloseBtn').click();
     };
 
     const params = new URLSearchParams(window.location.search);
